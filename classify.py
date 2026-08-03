@@ -1,52 +1,26 @@
-"""
-Support Ticket Classifier
---------------------------
-Reads a CSV of support tickets, classifies each one by URGENCY and CATEGORY
-using an LLM via the Groq API, and writes an output CSV with the new columns.
-
-Features:
-- Batching (multiple tickets per API call to cut cost/time)
-- Retry logic with exponential backoff (handles rate limits / transient errors)
-- Checkpointing (resumable — safe to re-run if it crashes mid-way)
-- Cost tracking (token usage -> estimated cost, printed at the end)
-
-Usage:
-    python classify.py
-"""
-
 import os
 import json
 import time
 import pandas as pd
 from groq import Groq
 from dotenv import load_dotenv
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
 load_dotenv()
 
 INPUT_CSV = "input.csv"
 OUTPUT_CSV = "output.csv"
 CHECKPOINT_CSV = "checkpoint.csv"
 
-MODEL = "openai/gpt-oss-20b"   # fast + cheap, good enough for classification
-BATCH_SIZE = 5                 # tickets per API call
+MODEL = "openai/gpt-oss-20b"   
+BATCH_SIZE = 5                 
 MAX_RETRIES = 4
 BASE_BACKOFF_SECONDS = 2
-
-# Groq pricing for openai/gpt-oss-20b (per million tokens) — update if pricing changes
 PRICE_PER_M_INPUT = 0.10
 PRICE_PER_M_OUTPUT = 0.50
 
 VALID_URGENCY = {"High", "Medium", "Low"}
 VALID_CATEGORY = {"Billing", "Technical", "Account", "General"}
-
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 
-# ---------------------------------------------------------------------------
-# Prompt construction
-# ---------------------------------------------------------------------------
 SYSTEM_PROMPT = """You are a support ticket triage assistant. For each ticket, decide:
 
 1. urgency: one of "High", "Medium", "Low"
@@ -73,10 +47,6 @@ def build_user_prompt(batch_df: pd.DataFrame) -> str:
     ]
     return "Classify these tickets:\n" + json.dumps(tickets, ensure_ascii=False)
 
-
-# ---------------------------------------------------------------------------
-# API call with retry/backoff
-# ---------------------------------------------------------------------------
 def call_llm_with_retry(batch_df: pd.DataFrame):
     last_error = None
     for attempt in range(1, MAX_RETRIES + 1):
@@ -90,8 +60,6 @@ def call_llm_with_retry(batch_df: pd.DataFrame):
                 temperature=0,
             )
             raw_text = response.choices[0].message.content.strip()
-
-            # some models wrap JSON in ```json fences despite instructions — strip defensively
             if raw_text.startswith("```"):
                 raw_text = raw_text.strip("`")
                 raw_text = raw_text.replace("json\n", "", 1).strip()
@@ -108,11 +76,6 @@ def call_llm_with_retry(batch_df: pd.DataFrame):
             time.sleep(wait)
 
     raise RuntimeError(f"Failed after {MAX_RETRIES} retries. Last error: {last_error}")
-
-
-# ---------------------------------------------------------------------------
-# Validation — catch hallucinated/invalid labels instead of trusting blindly
-# ---------------------------------------------------------------------------
 def validate_result(item: dict) -> dict:
     urgency = item.get("urgency", "")
     category = item.get("category", "")
@@ -125,11 +88,6 @@ def validate_result(item: dict) -> dict:
     item["urgency"] = urgency
     item["category"] = category
     return item
-
-
-# ---------------------------------------------------------------------------
-# Main pipeline
-# ---------------------------------------------------------------------------
 def main():
     df = pd.read_csv(INPUT_CSV)
     total_rows = len(df)
@@ -174,17 +132,11 @@ def main():
                 "category": item["category"],
                 "reasoning": item.get("reasoning", ""),
             })
-
-        # checkpoint after every batch so a crash doesn't lose progress
         batch_results_df = pd.DataFrame(results[-len(batch_df):])
         done_df = pd.concat([done_df, batch_results_df], ignore_index=True)
         done_df.to_csv(CHECKPOINT_CSV, index=False)
-
-    # merge classifications back onto original data, preserving original row order
     final_df = df.merge(done_df, on="id", how="left")
     final_df.to_csv(OUTPUT_CSV, index=False)
-
-    # cost calculation
     input_cost = (total_prompt_tokens / 1_000_000) * PRICE_PER_M_INPUT
     output_cost = (total_completion_tokens / 1_000_000) * PRICE_PER_M_OUTPUT
     total_cost = input_cost + output_cost
@@ -195,8 +147,6 @@ def main():
     print(f"Prompt tokens: {total_prompt_tokens} | Completion tokens: {total_completion_tokens}")
     print(f"Estimated cost: ${total_cost:.6f}")
     print(f"Output written to: {OUTPUT_CSV}")
-
-    # projection for the real 65k-row job
     if total_rows > 0:
         per_row_cost = total_cost / len(results) if results else 0
         projected_65k = per_row_cost * 65000
